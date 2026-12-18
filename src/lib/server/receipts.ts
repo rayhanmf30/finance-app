@@ -1,24 +1,37 @@
 import { db } from './db';
 import type { ReceiptExtraction } from '#lib/shared/models/domain';
-import { GROQ_API_KEY, GROQ_MODEL } from '$app/env/private';
+import { GEMINI_API_KEY, GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL } from '$app/env/private';
 
 /**
- * Konfigurasi ekstraksi struk via Groq (mengikuti pola KEUANGAN BOT v2.0):
- * - model via env `GROQ_MODEL`, fallback ke rantai model vision aktif;
- * - retry ber-backoff saat API gagal sesaat (429/5xx/network);
+ * Ekstraksi struk via AI vision (pola KEUANGAN BOT v2.0) dengan rantai multi-penyedia:
+ *
+ * 1. **Gemini Flash** (utama) — endpoint OpenAI-compatible resmi
+ *    `https://generativelanguage.googleapis.com/v1beta/openai/` — mendukung `image_url`
+ *    base64 + `response_format: json_object`. Termurah untuk scan interaktif
+ *    (free tier cukup untuk pemakaian personal).
+ * 2. **Groq** (fallback) — `qwen/qwen3.8-27b`, satu-satunya model vision self-serve Groq.
+ *
+ * Lainnya:
+ * - model via env `GEMINI_MODEL` / `GROQ_MODEL`, bila tidak diset memakai default masing-masing;
+ * - penyedia tanpa API key dilewati; bila keduanya kosong → mock (dev/demo);
+ * - model yang ditolak penyedia (decommissioned/model_not_found) → lanjut model berikutnya;
+ * - error sementara (429/5xx/network) di-retry ber-backoff hingga MAX_RETRIES;
  * - parsing JSON toleran (buang ```json fence, ambil blok {...} pertama);
  * - validasi hasil sebelum dipakai.
  *
  * Catatan model:
- * - `qwen/qwen3.8-27b` — model vision aktif di Groq (mendukung image_url + JSON mode);
- * - `meta-llama/llama-4-scout-17b-16e-instruct` sudah DIHENTIKAN Groq — jangan dipakai;
- * - `llama-3.3-70b-versatile` (yang dipakai bot teks WhatsApp) TIDAK mendukung gambar,
- *   sehingga tidak masuk rantai model scan.
- * https://console.groq.com/docs/vision
+ * - Gemini: model id dipin spesifik (bukan alias `-latest`) agar perubahan perilaku
+ *   upstream tidak terjadi diam-diam;
+ * - Groq: `qwen/qwen3.8-27b` adalah model reasoning hibrida — dikirim dengan
+ *   `reasoning_effort: 'none'` agar token tidak habis untuk reasoning;
+ *   `meta-llama/llama-4-scout` dan `llama-4-maverick` SUDAH DIHENTIKAN / dipindah
+ *   ke tier enterprise Groq — jangan dipakai lagi.
+ * https://console.groq.com/docs/vision | https://ai.google.dev/gemini-api/docs/openai
  */
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_MODEL = 'qwen/qwen3.8-27b';
-const FALLBACK_MODELS = ['meta-llama/llama-4-maverick-17b-128e-instruct'];
+const GROQ_DEFAULT_MODEL = 'qwen/qwen3.8-27b';
 const MAX_RETRIES = 2;
 
 const SYSTEM_PROMPT =
@@ -47,8 +60,17 @@ Aturan:
 - Data yang tidak ada diisi 0 atau string kosong sesuai tipe.
 - Fokus akurasi harga, kuantitas, diskon, dan total.`;
 
-interface GroqVisionResponse {
+interface AiVisionResponse {
 	choices?: { message?: { content?: string | null; reasoning?: string | null }; finish_reason?: string }[];
+}
+
+interface Provider {
+	/** Nama penyedia — dipakai di pesan error dan log. */
+	name: string;
+	url: string;
+	apiKey: string;
+	/** Rantai model (urut prioritas) — model yang ditolak dilewati. */
+	models: string[];
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -71,7 +93,7 @@ function parseAiJson(content: string): Record<string, unknown> {
 	}
 }
 
-/** Fallback mock bila GROQ_API_KEY belum diset (dev/demo). */
+/** Fallback mock bila tidak ada API key penyedia mana pun (dev/demo). */
 function mockExtraction(suggestedCategoryId: string | null): ReceiptExtraction {
 	return {
 		merchantName: 'Indomaret Kemang',
@@ -88,7 +110,7 @@ function mockExtraction(suggestedCategoryId: string | null): ReceiptExtraction {
 	};
 }
 
-function groqErrorText(detail: string): string {
+function providerErrorText(detail: string): string {
 	try {
 		const parsed = JSON.parse(detail) as { error?: { message?: string; code?: string } };
 		if (parsed.error?.message) {
@@ -101,20 +123,21 @@ function groqErrorText(detail: string): string {
 }
 
 /**
- * Panggil Groq vision dengan retry ber-backoff (pola `panggilGroq_` di KEUANGAN BOT).
- * - model yang ditolak Groq (decommissioned/model_not_found) langsung lanjut model fallback;
+ * Panggil endpoint OpenAI-compatible penyedia dengan retry ber-backoff.
+ * - model yang ditolak penyedia (decommissioned/model_not_found) langsung lanjut model berikutnya;
  * - error sementara (429/5xx/network) diulang hingga MAX_RETRIES dengan jeda 500ms × percobaan.
  */
-async function callGroq(apiKey: string, model: string, imageDataUrl: string): Promise<Response> {
+async function callProvider(provider: Provider, model: string, imageDataUrl: string): Promise<Response> {
 	// qwen3.x adalah model reasoning hibrida — matikan mode berpikir agar token
 	// tidak habis untuk reasoning dan keluar JSON langsung (`reasoning_effort: 'none'`).
+	// Penyedia lain (mis. Gemini) tidak menerima field ini — jangan dikirim.
 	const isQwen = model.toLowerCase().includes('qwen');
 
 	const send = () =>
-		fetch(GROQ_URL, {
+		fetch(provider.url, {
 			method: 'POST',
 			headers: {
-				authorization: `Bearer ${apiKey}`,
+				authorization: `Bearer ${provider.apiKey}`,
 				'content-type': 'application/json'
 			},
 			signal: AbortSignal.timeout(45_000),
@@ -148,7 +171,7 @@ async function callGroq(apiKey: string, model: string, imageDataUrl: string): Pr
 				await sleep(500 * (attempt + 1));
 				continue;
 			}
-			throw new Error(`Tidak dapat menghubungi Groq API: ${lastDetail}`);
+			throw new Error(`Tidak dapat menghubungi ${provider.name} API: ${lastDetail}`);
 		}
 
 		if (res.ok) return res;
@@ -157,72 +180,106 @@ async function callGroq(apiKey: string, model: string, imageDataUrl: string): Pr
 		const modelRelated = /decommissioned|model_not_found|does not exist|invalid model|not supported|unsupported/i.test(detail);
 		if (res.status === 400 && modelRelated) {
 			// Sinyal untuk pindah ke model berikutnya dalam rantai fallback.
-			const err = new Error(`Model "${model}" ditolak Groq: ${groqErrorText(detail)}`);
+			const err = new Error(`Model "${model}" ditolak ${provider.name}: ${providerErrorText(detail)}`);
 			(err as { code?: string }).code = 'E_MODEL_REJECTED';
 			throw err;
 		}
 
 		// 429 (rate limit) / 5xx (gangguan) / 401 sementara → coba ulang.
 		const retryable = res.status === 429 || res.status >= 500 || res.status === 401;
-		lastDetail = `Groq API ${res.status}: ${groqErrorText(detail)}`;
+		lastDetail = `${provider.name} API ${res.status}: ${providerErrorText(detail)}`;
 		if (retryable && attempt < MAX_RETRIES) {
 			await sleep(500 * (attempt + 1));
 			continue;
 		}
 		throw new Error(lastDetail);
 	}
-	throw new Error(`Groq API gagal setelah ${MAX_RETRIES + 1} percobaan: ${lastDetail}`);
+	throw new Error(`${provider.name} API gagal setelah ${MAX_RETRIES + 1} percobaan: ${lastDetail}`);
 }
 
-async function extractWithGroq(imageDataUrl: string): Promise<Omit<ReceiptExtraction, 'suggestedCategoryId'>> {
-	const apiKey = GROQ_API_KEY;
-	if (!apiKey) {
-		const err = new Error('GROQ_API_KEY belum diset.');
+/** Rantai penyedia aktif — hanya yang punya API key; Gemini dulu (lebih murah), lalu Groq. */
+function buildProviders(): Provider[] {
+	const providers: Provider[] = [];
+	if (GEMINI_API_KEY) {
+		providers.push({
+			name: 'Gemini',
+			url: GEMINI_URL,
+			apiKey: GEMINI_API_KEY,
+			models: [GEMINI_MODEL || GEMINI_DEFAULT_MODEL, ...(GEMINI_MODEL && GEMINI_MODEL !== GEMINI_DEFAULT_MODEL ? [GEMINI_DEFAULT_MODEL] : [])].filter(
+				(model, index, all) => all.indexOf(model) === index
+			)
+		});
+	}
+	if (GROQ_API_KEY) {
+		providers.push({
+			name: 'Groq',
+			url: GROQ_URL,
+			apiKey: GROQ_API_KEY,
+			models: [GROQ_MODEL || GROQ_DEFAULT_MODEL, ...(GROQ_MODEL && GROQ_MODEL !== GROQ_DEFAULT_MODEL ? [GROQ_DEFAULT_MODEL] : [])].filter(
+				(model, index, all) => all.indexOf(model) === index
+			)
+		});
+	}
+	return providers;
+}
+
+async function extractWithProviders(
+	imageDataUrl: string
+): Promise<Omit<ReceiptExtraction, 'suggestedCategoryId'>> {
+	const providers = buildProviders();
+	if (providers.length === 0) {
+		const err = new Error('GEMINI_API_KEY / GROQ_API_KEY belum diset.');
 		(err as { code?: string }).code = 'E_GROQ_NOT_SET';
 		throw err;
 	}
 
-	// Rantai model: env GROQ_MODEL → default saat ini → fallback vision lain.
-	const chain = [GROQ_MODEL || DEFAULT_MODEL, ...(GROQ_MODEL && GROQ_MODEL !== DEFAULT_MODEL ? [DEFAULT_MODEL] : []), ...FALLBACK_MODELS]
-		.filter((model, index, all) => all.indexOf(model) === index);
-
 	let lastErr: unknown = null;
-	for (const model of chain) {
-		let res: Response;
-		try {
-			res = await callGroq(apiKey, model, imageDataUrl);
-		} catch (err) {
-			if ((err as { code?: string }).code === 'E_MODEL_REJECTED') {
-				console.error(`[receipts] ${err instanceof Error ? err.message : err} — mencoba model berikutnya.`);
+	for (const provider of providers) {
+		for (const model of provider.models) {
+			let res: Response;
+			try {
+				res = await callProvider(provider, model, imageDataUrl);
+			} catch (err) {
+				if ((err as { code?: string }).code === 'E_MODEL_REJECTED') {
+					// Model mati di penyedia ini — coba model berikutnya dalam rantai.
+					console.error(`[receipts] ${err instanceof Error ? err.message : err} — mencoba model berikutnya.`);
+					lastErr = err;
+					continue;
+				}
+				// Error lain (quota/network/4xx) — lanjut ke penyedia berikutnya.
+				console.error(`[receipts] ${provider.name} gagal: ${err instanceof Error ? err.message : err} — mencoba penyedia berikutnya.`);
 				lastErr = err;
-				continue;
+				break;
 			}
-			throw err;
-		}
 
-		const payload = (await res.json().catch(() => null)) as GroqVisionResponse | null;
-		const choice = payload?.choices?.[0];
-		const content = (choice?.message?.content ?? '').trim();
-		if (!content) {
-			// finish_reason=length → token habis (biasanya karena reasoning); beri pesan spesifik.
-			const reason = choice?.finish_reason ?? 'unknown';
-			throw new Error(
-				reason === 'length'
-					? 'Balasan AI terpotong (token habis) — coba foto struk yang lebih sederhana.'
-					: 'Groq tidak mengembalikan isi balasan.'
-			);
-		}
+			const payload = (await res.json().catch(() => null)) as AiVisionResponse | null;
+			const choice = payload?.choices?.[0];
+			const content = (choice?.message?.content ?? '').trim();
+			if (!content) {
+				// finish_reason=length → token habis (biasanya karena reasoning); beri pesan spesifik.
+				const reason = choice?.finish_reason ?? 'unknown';
+				lastErr = new Error(
+					reason === 'length'
+						? 'Balasan AI terpotong (token habis) — coba foto struk yang lebih sederhana.'
+						: `${provider.name} tidak mengembalikan isi balasan.`
+				);
+				console.error(`[receipts] ${lastErr instanceof Error ? lastErr.message : lastErr} — mencoba penyedia berikutnya.`);
+				break;
+			}
 
-		let parsed: Record<string, unknown>;
-		try {
-			parsed = parseAiJson(content);
-		} catch {
-			const err = new Error('Balasan AI bukan JSON yang valid.');
-			(err as { code?: string }).code = 'E_AI_BAD_JSON';
-			throw err;
-		}
+			let parsed: Record<string, unknown>;
+			try {
+				parsed = parseAiJson(content);
+			} catch {
+				lastErr = new Error('Balasan AI bukan JSON yang valid.');
+				(lastErr as { code?: string }).code = 'E_AI_BAD_JSON';
+				console.error(`[receipts] ${provider.name}/${model}: balasan bukan JSON — mencoba penyedia berikutnya.`);
+				break;
+			}
 
-		return normalizeExtraction(parsed);
+			console.info(`[receipts] Ekstraksi sukses via ${provider.name}/${model}.`);
+			return normalizeExtraction(parsed);
+		}
 	}
 	throw lastErr instanceof Error ? lastErr : new Error('Ekstraksi struk gagal.');
 }
@@ -259,6 +316,13 @@ function normalizeExtraction(parsed: Record<string, unknown>): Omit<ReceiptExtra
 		total: num(parsed.total)
 	};
 
+	// Validasi silang: bila total kosong tapi item terbaca, hitung dari item.
+	// (sum(item) + tax - discount) — jangan sampai transaksi tersimpan bernilai 0.
+	if (extraction.total <= 0 && extraction.items.length > 0) {
+		const computedTotal = extraction.items.reduce((sum, item) => sum + item.subtotal, 0) + extraction.tax - extraction.discount;
+		if (computedTotal > 0) extraction.total = Math.round(computedTotal * 100) / 100;
+	}
+
 	// Struk tidak terbaca: tidak ada item dan tidak ada total — jangan balas kosong,
 	// minta pengguna coba foto lain (ini penyebab "review" yang tidak muncul apa pun).
 	if (extraction.items.length === 0 && extraction.total <= 0 && !extraction.merchantName) {
@@ -272,9 +336,10 @@ function normalizeExtraction(parsed: Record<string, unknown>): Omit<ReceiptExtra
 }
 
 /**
- * Ekstraksi struk memakai AI Groq (vision) — fokus pada data struk:
- * merchant, tanggal, rincian barang (nama, kuantitas, harga, diskon), pajak, dan total.
- * Bila GROQ_API_KEY tidak diset, memakai data mock agar pengembangan tetap jalan.
+ * Ekstraksi struk memakai AI vision — rantai multi-penyedia Gemini → Groq —
+ * fokus pada data struk: merchant, tanggal, rincian barang (nama, kuantitas,
+ * harga, diskon), pajak, dan total.
+ * Bila tidak ada API key penyedia yang diset, memakai data mock agar pengembangan tetap jalan.
  */
 export async function parseReceipt(userId: string, imageDataUrl?: string): Promise<ReceiptExtraction> {
 	const categories = await db`
@@ -284,15 +349,15 @@ export async function parseReceipt(userId: string, imageDataUrl?: string): Promi
 	`;
 	const suggested = categories.find((c) => c.name === 'Belanja') ?? categories[0];
 
-	if (!imageDataUrl || !GROQ_API_KEY) {
+	if (!imageDataUrl || buildProviders().length === 0) {
 		return mockExtraction(suggested?.id ?? null);
 	}
 
 	try {
-		const extraction = await extractWithGroq(imageDataUrl);
+		const extraction = await extractWithProviders(imageDataUrl);
 		return { ...extraction, suggestedCategoryId: suggested?.id ?? null };
 	} catch (err) {
-		console.error('[receipts] Ekstraksi Groq gagal:', err instanceof Error ? err.message : err);
+		console.error('[receipts] Ekstraksi struk gagal:', err instanceof Error ? err.message : err);
 		throw err;
 	}
 }

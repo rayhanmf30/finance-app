@@ -46,7 +46,7 @@ Untuk database baru cukup jalankan `server/schema.sql` yang sudah termasuk semua
 | `/api/transactions/[id]` | GET/PUT/DELETE | Detail + rincian barang; **ubah di tempat (UPDATE)** — id & created_at tetap, saldo dompet direkonsiliasi (items lama dipertahankan bila tidak dikirim); hapus dengan pembalikan saldo |
 | `/api/dashboard/summary` | GET | Cashflow, breakdown kategori, total saldo, status budget |
 | `/api/budgets` | GET/POST | Status budget real-time & buat aturan budget |
-| `/api/receipts/parse` | POST | Ekstraksi struk via AI Groq (multipart field `receipt`) — fallback mock bila `GROQ_API_KEY` kosong |
+| `/api/receipts/parse` | POST | Ekstraksi struk via AI vision multi-penyedia **Gemini → Groq** (multipart field `receipt`) — fallback mock bila tidak ada API key |
 | `/api/health` | GET | Cek konektivitas aplikasi + database (untuk verifikasi deployment) |
 | `/api/auth/register` | POST | Daftar akun baru (nama, email, password) — otomatis login + dompet awal |
 | `/api/auth/login` | POST | Masuk (email + password) → session cookie httpOnly 7 hari |
@@ -196,11 +196,16 @@ Aplikasi dapat di-*install* ke home screen (Android/iOS/desktop):
 - **Pindah saldo antar dompet:** pilih tipe **Transfer** pada form transaksi (halaman Tambah Transaksi maupun modal edit) — pilih dompet sumber + dompet tujuan, saldo dompet sumber berkurang dan dompet tujuan bertambah secara atomik.
 - **Standar pencarian:** di semua halaman, filter pencarian hanya diterapkan setelah tombol **Cari** ditekan (bukan live saat mengetik). Saat memuat/mencari, **tabel tidak dihilangkan** — hanya body (`tbody`) yang diganti skeleton, header tabel tetap tampil.
 - **Tambah Transaksi:** halaman khusus `/transactions/new` dengan form transaksi penuh, diakses lewat tombol "+ Tambah Transaksi" pada halaman transaksi.
-- **Scan Resi:** berupa **modal di halaman transaksi** (tombol "Scan Resi" di samping "Tambah Transaksi" — tidak lagi route terpisah). drag-and-drop gambar (jpg/png/webp, maks 5MB), kompresi sisi klien, ekstraksi terstruktur via **AI Groq** (merchant, tanggal, item + harga/diskon, pajak/diskon, total). Hasil scan disimpan sebagai **satu transaksi lengkap dengan rincian barangnya** ke tabel `transaction_items` (nama, quantity, harga satuan, diskon) — ditampilkan pada modal detail transaksi.
+- **Scan Resi:** berupa **modal di halaman transaksi** (tombol "Scan Resi" di samping "Tambah Transaksi" — tidak lagi route terpisah). drag-and-drop gambar (jpg/png/webp, maks 5MB), kompresi sisi klien, ekstraksi terstruktur via **AI vision multi-penyedia (Gemini utama, fallback Groq)** (merchant, tanggal, item + harga/diskon, pajak/diskon, total). Hasil scan disimpan sebagai **satu transaksi lengkap dengan rincian barangnya** ke tabel `transaction_items` (nama, quantity, harga satuan, diskon) — ditampilkan pada modal detail transaksi.
 
 - **Validasi saldo transfer:** saldo dompet **tidak boleh minus** akibat TRANSFER — server menolak (400 "Saldo dompet sumber tidak cukup untuk transfer ini.") saat membuat transfer yang melebihi saldo, maupun saat mengedit transfer (mis. menaikkan nominal atau membalik arah) yang membuat saldo proyeksi dompet sumber negatif.
 
-> Ekstraksi memakai model vision Groq (`https://api.groq.com/openai/v1/chat/completions`) secara server-side. Atur env `GROQ_API_KEY` dan opsional `GROQ_MODEL` (default `qwen/qwen3.8-27b` — model vision Groq yang didukung; model lama llama-4-scout sudah dihentikan Groq). Bila key kosong, server memakai data *mock* agar alur tetap bisa dicoba.
+> Ekstraksi memakai AI vision secara server-side dengan rantai multi-penyedia: **Gemini Flash (utama)** → **Groq qwen3.8-27b (fallback)** — keduanya lewat endpoint OpenAI-compatible (`image_url` base64 + `response_format: json_object`).
+>
+> - **Gemini** (utama, termurah — free tier cukup untuk pemakaian personal): atur env `GEMINI_API_KEY` dan opsional `GEMINI_MODEL` (default `gemini-2.5-flash`, id model dipin spesifik). Key: <https://aistudio.google.com/apikey>
+> - **Groq** (fallback): atur env `GROQ_API_KEY` dan opsional `GROQ_MODEL` (default `qwen/qwen3.8-27b` — model vision Groq yang didukung; model lama llama-4-scout/maverick sudah dihentikan Groq).
+>
+> Penyedia tanpa API key dilewati; model yang ditolak otomatis lanjut ke model/penyedia berikutnya. Bila keduanya kosong, server memakai data *mock* agar alur tetap bisa dicoba.
 
 - **Tombol proses dengan loading:** semua tombol yang memicu proses (simpan transaksi, simpan budget, cari, blokir, simpan password, dll.) menampilkan spinner dan tidak bisa diklik dua kali selama proses berjalan. Input form **tidak dikosongkan** sebelum proses berhasil (form tambah transaksi dikosongkan hanya setelah sukses).
 
