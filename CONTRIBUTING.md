@@ -108,3 +108,29 @@ Aturan baku untuk perilaku umum di semua halaman:
 11. **Notifikasi via toast** — **ATURAN WAJIB: semua notifikasi hasil aksi (berhasil, gagal, info, peringatan) di seluruh aplikasi WAJIB memakai toast global** — `import { toast } from '#lib/shared/toast/toast.store.svelte'` lalu `toast.success/error/info/warning(pesan)`. Komponen `ToastHost.svelte` dipasang sekali di `+layout.svelte`. Jangan memakai `alert()`, dan jangan membuat banner/inline notice untuk hasil aksi. Pengecualian: pesan validasi field pada form (terikat pada input, mis. format file unggahan) dan state field di `TransactionForm` tetap inline.
 
 12. **Input nominal & tanggal memakai komponen baku** — ATURAN WAJIB: input nominal (amount/limit/total/saldo awal) **wajib memakai `AmountInput.svelte`** (separator ribuan otomatis, ketik `100000` tampil `100.000`, `bind:value` tetap mengirim number murni ke API), dan input tanggal **wajib memakai `DatePicker.svelte`** (gaya HeroUI: field tersegmentasi `dd / mm / yyyy` yang bisa diketik + popover kalender klik-pilih; `bind:value` mengirim `YYYY-MM-DD`). Jangan memakai `<input type="number">`/`<Input type="date">` untuk kebutuhan ini.
+
+## Standar Backend & API
+
+Aturan baku untuk semua endpoint di `src/routes/api/` (SvelteKit + `postgres`/postgres.js):
+
+1. **Isolasi data per-user wajib** — setiap handler memanggil `requireUserId(locals)` (atau `requireAdmin` untuk endpoint admin), dan **setiap query difilter per `user_id`** (`WHERE user_id = ${userId}` / scoped via join). Tidak ada endpoint privat yang mengembalikan data lintas pengguna. Endpoint admin yang mengelola data global (mis. `wallet_types`) dibatasi `user_id IS NULL`.
+2. **Pitfall postgres.js (KRITIS)**:
+   - `WHERE id IN ${array}` **rusak** (menghasilkan syntax error `$1`) — gunakan **`= ANY(${array})`**.
+   - Parameter `null` **tidak bisa** lewat template literal — pola `NULLIF(${x}, '')::uuid` bila kolom opsional.
+   - UPDATE dinamis memakai **`db.unsafe<T[]>(sql, values)`** dengan placeholder bernomor (`$1`, `$2`, …) yang dibangun dari array `fields`/`values`.
+   - UUID dari path/params selalu di-cast eksplisit (`${id}::uuid`).
+3. **Format uang** — `DECIMAL(15,2)` di database, dikonversi ke `number` di lapisan API (`Number(row.col)`), tidak pernah string. Saldo **tidak boleh minus**: server memvalidasi transfer (saldo sumber cukup) saat membuat **maupun mengedit** transaksi, termasuk proyeksi arah transfer yang dibalik.
+4. **Operasi multi-tabel atomik** — perubahan yang menyentuh lebih dari satu tabel (transaksi + saldo dompet, dst.) wajib di dalam `db.begin` dengan `SELECT ... FOR UPDATE` pada baris dompet yang terlibat.
+5. **Error server berkode `E_*`** — semua penolakan dikirim `error(status, { message, code: 'E_*' })` (mis. `E_INSUFFICIENT_BALANCE`, `E_WT_USED`, `E_CAT_BAD_NAME`) dan **kodenya wajib punya padanan kamus** `errors.E_*` di `messages.ts` (id + en). Jangan pernah mengirim pesan teknis DB mentah ke client.
+6. **Guard destruktif di server** — penghapusan data yang masih dipakai **ditolak 409** dengan kode `E_*` (kategori dipakai transaksi/sub-kategori/budget, tipe dompet dipakai dompet, dompet dipakai transaksi termasuk `destination_wallet_id`). Validasi UI tidak pernah cukup sendirian.
+7. **Skema & migrasi** — `server/schema.sql` + `server/seed.sql` selalu diperbarui untuk fresh install; setiap perubahan skema pada database yang sudah berjalan wajib punya file migrasi idempoten di `server/migrations/` (aman dijalankan berulang via SQL Editor Supabase). **Migrasi baru wajib dicatat sebagai instruksi WAJIB di deskripsi/komentar PR.**
+
+## Quality Gate (Verifikasi Sebelum Selesai)
+
+Setiap rangkaian perubahan **wajib lolos semua gerbang ini** sebelum di-push dan dianggap selesai:
+
+1. **`npm run check`** — svelte-check harus **0 error, 0 warning**.
+2. **`npm run build`** — build produksi (adapter-vercel) sukses tanpa error.
+3. **Smoke test / E2E API** untuk perubahan backend — uji endpoint yang berubah (CRUD lengkap + guard error + regresi endpoint terkait) terhadap database lokal + dev server, bukan hanya asumsi dari bacaan kode.
+4. **Verifikasi hasil tulis file** — file yang baru dibuat/diubah diperiksa ulang (grep/partial read) untuk memastikan tidak ada tulisan yang korup/terpotong.
+5. **PR tidak boleh dibuka dengan gerbang yang merah** — bila check/build gagal setelah push, perbaiki dan ulangi alur dari commit.
