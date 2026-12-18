@@ -28,7 +28,15 @@ export const variables = defineEnvVars({
 	AUTH_SECRET: {
 		schema: (value) => value
 	},
-	/** API key Groq untuk ekstraksi struk (opsional — tanpa ini pakai mock). */
+	/** API key Google Gemini untuk ekstraksi struk (utama; opsional — tanpa ini lanjut ke Groq/mock). */
+	GEMINI_API_KEY: {
+		schema: (value) => value
+	},
+	/** Model vision Gemini, default gemini-2.5-flash (endpoint OpenAI-compatible). */
+	GEMINI_MODEL: {
+		schema: (value) => value
+	},
+	/** API key Groq untuk ekstraksi struk (fallback bila Gemini gagal/tidak diset). */
 	GROQ_API_KEY: {
 		schema: (value) => value
 	},
